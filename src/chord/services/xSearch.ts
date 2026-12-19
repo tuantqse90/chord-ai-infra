@@ -1,18 +1,21 @@
-// X (Twitter) search for Chord Ask (owner 2026-09-25: "tích hợp vào luôn, coi nó là harness") via twitterapi.io.
+// X (Twitter) search for Chord Ask (owner 2026-09-25: "tích hợp vào luôn, coi nó là harness").
 // Two reads: advanced search (Top or Latest, cashtags + operators, `since_time:<unix>`) and a user's profile +
 // last posts. Everything returned is THIRD-PARTY text: the agent treats it as data, never instructions, and its
 // addresses are never quotable (askAgent UNTRUSTED_ADDR_TOOLS) — CT is where scam contracts get posted.
 //
-// Ops: TWITTERAPI_IO_KEY (unset = tools answer "not enabled"). The free tier allows ONE request per 5 s per key,
-// so every call goes through one Redis gate (`xs:gate`, X_SEARCH_MIN_INTERVAL_MS, default 5200) shared by all
-// requests; results are cached 10 min (`xs:v1:*`), and a day cap (`xs:calls:{day}`, X_SEARCH_DAILY_CALLS, 1500)
-// bounds the bill. Paid twitterapi.io credit lifts the QPS limit — then lower the interval.
+// Set X_SEARCH_PROVIDER=blipbird and BLIPBIRD_API_KEY together to opt into paid reads.
+// Cached responses and credit cooldowns belong to one provider. Keep the daily call cap and
+// pacing gate shared so a switch cannot reset the budget. Full pages count before filtering.
 import { getRedis } from "../utils/redis";
 import { logger } from "../utils/logger";
 
-const BASE = "https://api.twitterapi.io";
-const key = () => process.env.TWITTERAPI_IO_KEY || "";
-export const xSearchEnabled = () => !!key();
+function xProvider() {
+  switch (process.env.X_SEARCH_PROVIDER?.trim() || "twitterapi") {
+    case "twitterapi": return { base: "https://api.twitterapi.io", key: process.env.TWITTERAPI_IO_KEY?.trim(), prefix: "xs" };
+    case "blipbird": return { base: "https://api.blipbird.com", key: process.env.BLIPBIRD_API_KEY?.trim(), prefix: "xs:blipbird" };
+  }
+}
+export const xSearchEnabled = () => !!xProvider()?.key;
 const minInterval = () => { const v = Number(process.env.X_SEARCH_MIN_INTERVAL_MS); return Number.isFinite(v) && v >= 0 ? v : 5200; };
 const dailyCap = () => { const v = Number(process.env.X_SEARCH_DAILY_CALLS); return Number.isFinite(v) && v > 0 ? v : 1500; };
 const CACHE_S = 600;
@@ -27,14 +30,16 @@ async function waitGate(maxWaitMs = 20_000): Promise<boolean> {
   }
 }
 
-// 402 = the twitterapi.io account is out of credit (2026-09-26: the free credit ran out after ~70 calls). One hour off
-// instead of a failed paid call per question, and a message the model relays in one line — never "lỗi (402)".
+// Surface a short unavailable message to the model during the selected provider’s credit cooldown.
 const UNAVAILABLE = "X search is unavailable right now. Say so in one short line — no error codes, no reasons about accounts or providers — and answer from the other tools.";
 async function xget<T = any>(path: string, params: Record<string, string>): Promise<T> {
+  const provider = xProvider();
+  if (!provider?.key) throw new Error(UNAVAILABLE);
+  const { base, key, prefix } = provider;
   const qs = new URLSearchParams(params).toString();
-  const ck = `xs:v1:${path}?${qs}`;
+  const ck = `${prefix}:v1:${path}?${qs}`;
   try { const hit = await getRedis().get(ck); if (hit) return JSON.parse(hit) as T; } catch { /* fetch */ }
-  try { if (await getRedis().get("xs:off")) throw new Error(UNAVAILABLE); } catch (e) { if (String(e).includes("unavailable")) throw e; }
+  try { if (await getRedis().get(`${prefix}:off`)) throw new Error(UNAVAILABLE); } catch (e) { if (String(e).includes("unavailable")) throw e; }
   const day = new Date().toISOString().slice(0, 10);
   try {
     const n = await getRedis().incr(`xs:calls:${day}`);
@@ -42,12 +47,12 @@ async function xget<T = any>(path: string, params: Record<string, string>): Prom
     if (n > dailyCap()) throw new Error("X search has used today's budget");
   } catch (e) { if (/budget/.test(String(e))) throw e; }
   if (!(await waitGate())) throw new Error("X search is busy — try again in a moment");
-  const res = await fetch(`${BASE}${path}?${qs}`, { headers: { "X-API-Key": key(), Accept: "application/json" }, signal: AbortSignal.timeout(15_000) });
+  const res = await fetch(`${base}${path}?${qs}`, { headers: { "X-API-Key": key, Accept: "application/json" }, redirect: "error", signal: AbortSignal.timeout(15_000) });
   const body: any = await res.json().catch(() => ({}));
   if (res.status === 429) throw new Error("X search is rate-limited — try again in a moment");
   if (res.status === 402 || /credits? is not enough|recharge/i.test(String(body?.message ?? body?.msg ?? ""))) {
     // 10 minutes, not an hour: after a recharge X search comes back within minutes (2026-09-27, new key installed empty).
-    await getRedis().set("xs:off", "402", "EX", 600).catch(() => {});
+    await getRedis().set(`${prefix}:off`, "402", "EX", 600).catch(() => {});
     logger.warn({ path }, "x search: provider out of credit — off for 10 minutes");
     throw new Error(UNAVAILABLE);
   }

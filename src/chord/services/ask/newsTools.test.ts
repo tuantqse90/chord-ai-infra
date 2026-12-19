@@ -8,7 +8,7 @@ import { _resetNewsDb, insertNews, queryNews, type NewsItem } from "../newsFeed"
 import { getRedis } from "../../utils/redis";
 import { mockFetch, resetRedis, type MockFetchHandle } from "../../testkit/helpers";
 
-const ENV_KEYS = ["DB_PATH", "NEWS_FEED", "TWITTERAPI_IO_KEY", "X_SEARCH_MIN_INTERVAL_MS", "TAVILY_API_KEY", "SERPER_API_KEY", "BRAVE_SEARCH_API_KEY", "WEB_SEARCH_PROVIDER", "RENDERER_URL"];
+const ENV_KEYS = ["DB_PATH", "NEWS_FEED", "X_SEARCH_PROVIDER", "BLIPBIRD_API_KEY", "TWITTERAPI_IO_KEY", "X_SEARCH_MIN_INTERVAL_MS", "TAVILY_API_KEY", "SERPER_API_KEY", "BRAVE_SEARCH_API_KEY", "WEB_SEARCH_PROVIDER", "RENDERER_URL"];
 const saved: Record<string, string | undefined> = {};
 let fx: MockFetchHandle | null = null;
 beforeEach(() => {
@@ -144,6 +144,31 @@ describe("news tools: case blocks", () => {
     expect(v.linkCol).toBe(5);
     expect(v.posts.items[0].avatar).toBe("https://pbs.twimg.com/profile_images/1/a_x96.jpg");
     expect(v.posts.label).toBe("Top posts · last 24h");
+  });
+  it("keeps the paid X host, key and credit cooldown together across provider changes", async () => {
+    process.env.TWITTERAPI_IO_KEY = "legacy";
+    process.env.X_SEARCH_PROVIDER = "blipbird";
+    process.env.X_SEARCH_MIN_INTERVAL_MS = "0";
+    expect(newsToolOffered("x_search")).toBe(false);
+    process.env.BLIPBIRD_API_KEY = "selected";
+    expect(newsToolOffered("x_search")).toBe(true);
+    await getRedis().set("xs:off", "402", "EX", 600);
+    fx?.restore();
+    fx = mockFetch({
+      "api.blipbird.com/twitter/user/info": { data: { userName: "demo", name: "Demo" } },
+      "api.blipbird.com/twitter/user/last_tweets": { data: { tweets: [] } },
+      "api.blipbird.com/twitter/tweet/advanced_search": new Response("{}", { status: 402 }),
+    });
+    await runNewsTool("x_user", { user: "@demo" });
+    await runNewsTool("x_search", { query: "demo" });
+    expect(await getRedis().get("xs:blipbird:off")).toBe("402");
+    await runNewsTool("x_search", { query: "again" });
+    expect(fx.calls).toHaveLength(3);
+    for (const { url, init } of fx.calls) {
+      expect(new URL(url).origin).toBe("https://api.blipbird.com");
+      expect(new Headers(init?.headers).get("X-API-Key")).toBe("selected");
+      expect(init?.redirect).toBe("error");
+    }
   });
   it("x_user without a key falls back to the FxTwitter profile", async () => {
     fx?.restore();
